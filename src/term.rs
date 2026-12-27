@@ -20,6 +20,8 @@ pub struct Term {
     pub show_cursor: bool,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
+    pub mouse_mode: u16, // 0 (выкл), 1000, 1002 или 1003
+    pub sgr_mouse: bool,
     pub title: Option<String>,
     pub alt: bool,
     pub reply: Vec<u8>, // ответы программам
@@ -104,6 +106,7 @@ impl Term {
             offset: 0, cx: 0, cy: 0,
             show_cursor: true, app_cursor: false, alt: false,
             bracketed_paste: false, title: None,
+            mouse_mode: 0, sgr_mouse: false,
             reply: Vec::new(),
             saved_lines: Vec::new(),
             saved_cursor: (0, 0),
@@ -312,6 +315,8 @@ impl Perform for Term {
                     match p[0] {
                         1 => self.app_cursor = on,
                         2004 => self.bracketed_paste = on,
+                        1000 | 1002 | 1003 => self.mouse_mode = if on { p[0] } else { 0 },
+                        1006 => self.sgr_mouse = on,
                         25 => self.show_cursor = on,
                         47 | 1047 | 1049 => self.set_alt(on),
                         _ => {}

@@ -33,6 +33,7 @@ struct App {
     screen: Option<Screen>,
     mods: ModifiersState,
     wheel: f64,
+    held: Option<u8>,                // кнопка, нажатие которой отдано программе
     mouse: (usize, usize),           // клетка под мышью: (колонка, строка экрана)
     anchor: Option<(usize, usize)>,  // где нажали кнопку: (строка, колонка)
     selection: Option<((usize, usize), (usize, usize))>,
@@ -45,6 +46,26 @@ impl App {
 
     fn redraw(&self) {
         if let Some(s) = &self.screen { s.window.request_redraw(); }
+    }
+
+    /// Программа просит мышь себе. С зажатым Shift мышь остаётся у терминала.
+    fn grabbed(&self) -> bool {
+        self.term.mouse_mode != 0 && !self.mods.shift_key()
+    }
+
+    /// Сообщает программе о событии мыши в формате xterm.
+    fn report(&mut self, mut code: u8, release: bool) {
+        if self.mods.alt_key() { code += 8; }
+        if self.mods.control_key() { code += 16; }
+        let (x, y) = self.mouse;
+        let bytes = if self.term.sgr_mouse {
+            let end = if release { 'm' } else { 'M' };
+            format!("\x1b[<{code};{};{}{end}", x + 1, y + 1).into_bytes()
+        } else {
+            if release { code |= 3; }
+            vec![0x1b, b'[', b'M', 32 + code, 33 + x.min(222) as u8, 33 + y.min(222) as u8]
+        };
+        self.send(&bytes);
     }
 
     fn point(&self) -> (usize, usize) {
@@ -117,7 +138,10 @@ impl App {
         };
         let lines = self.wheel.trunc() as isize;
         self.wheel = self.wheel.fract();
-        if self.term.alt {
+        if self.grabbed() {
+            let code = if lines > 0 { 64 } else { 65 };
+            for _ in 0..lines.unsigned_abs().div_ceil(3) { self.report(code, false); }
+        } else if self.term.alt {
             // в less и vim истории нет, поэтому шлём стрелки
             let arrow: &[u8] = match (lines > 0, self.term.app_cursor) {
                 (true, true) => b"\x1bOA",
@@ -195,7 +219,14 @@ impl ApplicationHandler<Msg> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 let x = (position.x.max(0.0) as usize / self.renderer.cell_w).min(self.term.cols - 1);
                 let y = (position.y.max(0.0) as usize / self.renderer.cell_h).min(self.term.rows - 1);
+                let moved = self.mouse != (x, y);
                 self.mouse = (x, y);
+                let mode = self.term.mouse_mode;
+                if moved && self.anchor.is_none() && self.grabbed()
+                    && (mode == 1003 || (mode == 1002 && self.held.is_some()))
+                {
+                    self.report(self.held.unwrap_or(3) + 32, false);
+                }
                 if let Some(a) = self.anchor {
                     let b = self.point();
                     if a != b || self.selection.is_some() {
@@ -205,6 +236,19 @@ impl ApplicationHandler<Msg> for App {
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                let code = match button {
+                    MouseButton::Left => 0,
+                    MouseButton::Middle => 1,
+                    MouseButton::Right => 2,
+                    _ => return,
+                };
+                let pressed = state == ElementState::Pressed;
+                if (pressed && self.grabbed()) || (!pressed && self.held == Some(code)) {
+                    self.held = pressed.then_some(code);
+                    self.selection = None;
+                    self.report(code, !pressed);
+                    return self.redraw();
+                }
                 match (button, state) {
                     (MouseButton::Left, ElementState::Pressed) => {
                         self.selection = None;
@@ -253,6 +297,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         screen: None,
         mods: ModifiersState::empty(),
         wheel: 0.0,
+        held: None,
         mouse: (0, 0),
         anchor: None,
         selection: None,
