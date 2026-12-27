@@ -1,6 +1,6 @@
 //! "Мозг" терминала: сетка символов, курсор и история. Про окна ничего не знает.
 use std::collections::VecDeque;
-use std::mem::{replace, swap};
+use std::mem::{replace, swap, take};
 use vte::{Params, Perform};
 
 const HISTORY: usize = 5000;
@@ -50,6 +50,48 @@ fn color(n: u16) -> u32 {
         }
         _ => (8 + 10 * (n - 232)) * 0x010101,
     }
+}
+
+/// Склеивает перенесённые строки обратно и режет их под новую ширину.
+/// Курсор задан и возвращается как (колонка, номер строки).
+fn reflow(mut old: Vec<Line>, cursor: (usize, usize), cols: usize, blank: Cell)
+    -> (Vec<Line>, (usize, usize))
+{
+    let empty = |c: &Cell| c.c == ' ' && c.bg == blank.bg;
+    // пустые строки под курсором не нужны
+    while old.len() > cursor.1 + 1 && old.last().is_some_and(|l| l.iter().all(empty)) {
+        old.pop();
+    }
+
+    let mut out: Vec<Line> = Vec::new();
+    let mut new_cursor = (0, 0);
+    let mut text: Line = Vec::new(); // одна логическая строка целиком
+    let mut at = None; // где в ней стоит курсор
+    let last = old.len().saturating_sub(1);
+    for (i, mut line) in old.into_iter().enumerate() {
+        if i == cursor.1 { at = Some(text.len() + cursor.0); }
+        let wrapped = line.last().is_some_and(|c| c.wrap);
+        if let Some(c) = line.last_mut() { c.wrap = false; }
+        text.append(&mut line);
+        if wrapped && i != last { continue; }
+
+        while text.len() > at.unwrap_or(0) && text.last().is_some_and(empty) { text.pop(); }
+        let mut count = text.len().div_ceil(cols).max(1);
+        if let Some(p) = at.take() {
+            // курсор сразу за последним символом полной строки остаётся на ней
+            let row = if p > 0 && p % cols == 0 && p == text.len() { p / cols - 1 } else { p / cols };
+            new_cursor = (p - row * cols, out.len() + row);
+            count = count.max(row + 1);
+        }
+        text.resize(count * cols, blank);
+        for (n, chunk) in text.chunks(cols).enumerate() {
+            let mut row = chunk.to_vec();
+            row[cols - 1].wrap = n + 1 < count;
+            out.push(row);
+        }
+        text.clear();
+    }
+    (out, new_cursor)
 }
 
 impl Term {
@@ -149,25 +191,44 @@ impl Term {
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
-        while self.lines.len() > rows {
-            if self.cy >= rows {
-                let line = self.lines.remove(0);
-                self.remember(line);
-                self.cy -= 1;
-            } else {
-                self.lines.pop();
-            }
-        }
-        let blank = self.blank();
-        self.lines.resize(rows, Vec::new());
-        for line in self.lines.iter_mut().chain(self.history.iter_mut()) {
-            line.resize(cols, blank);
+        if (cols, rows) == (self.cols, self.rows) { return; }
+        let blank = Cell { c: ' ', fg: self.def_fg, bg: self.def_bg, wrap: false };
+
+        // в alt-режиме обычный экран отложен в saved_lines, переносим именно его
+        let (main, cursor) = if self.alt {
+            (take(&mut self.saved_lines), self.saved_cursor)
+        } else {
+            (take(&mut self.lines), (self.cx, self.cy))
+        };
+        let mut all: Vec<Line> = self.history.drain(..).collect();
+        let cursor = (cursor.0, all.len() + cursor.1);
+        all.extend(main);
+
+        let (mut out, (x, y)) = reflow(all, cursor, cols, blank);
+        // экран это последние rows строк, но курсор обязан на него попасть
+        let start = out.len().saturating_sub(rows).min(y);
+        let mut screen = out.split_off(start);
+        screen.resize(rows, vec![blank; cols]);
+        out.drain(..out.len().saturating_sub(HISTORY));
+        self.history = out.into();
+        self.offset = 0;
+
+        if self.alt {
+            self.saved_lines = screen;
+            self.saved_cursor = (x.min(cols - 1), y - start);
+            // vim, less и прочие сами перерисуются после ресайза
+            self.lines.resize(rows, Vec::new());
+            for line in &mut self.lines { line.resize(cols, blank); }
+        } else {
+            self.lines = screen;
+            self.cx = x;
+            self.cy = y - start;
         }
         self.cols = cols;
         self.rows = rows;
         self.top = 0;
         self.bottom = rows - 1;
-        self.goto(self.cx, self.cy);
+        self.cy = self.cy.min(rows - 1);
     }
 
     fn set_alt(&mut self, on: bool) {
@@ -181,7 +242,6 @@ impl Term {
         } else {
             swap(&mut self.lines, &mut self.saved_lines);
             self.alt = false;
-            self.resize(self.cols, self.rows); // окно могли изменить
             self.goto(self.saved_cursor.0, self.saved_cursor.1);
         }
     }
@@ -352,6 +412,16 @@ mod tests {
     fn feed(t: &mut Term, s: &str) {
         let mut parser = vte::Parser::new();
         for b in s.bytes() { parser.advance(t, b); }
+    }
+
+    #[test]
+    fn resize_keeps_text() {
+        let mut t = Term::new(10, 4, 7, 0);
+        feed(&mut t, "abcdefghijklmno\r\n$ ");
+        t.resize(4, 4);
+        t.resize(20, 4);
+        assert_eq!(t.text((0, 0), (1, 19)), "abcdefghijklmno\n$");
+        assert_eq!((t.cx, t.cy), (2, 1));
     }
 
     #[test]
