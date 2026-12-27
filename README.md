@@ -1,6 +1,6 @@
 # st-rs
 
-A port of the suckless st terminal to Rust, for Wayland.
+A port of the suckless st terminal to Rust, for Wayland and X11.
 Written with the help of Claude.
 
 ## Features
@@ -11,7 +11,7 @@ Written with the help of Claude.
 
 ## Requirements
 
-fontconfig, wl-clipboard
+fontconfig, wl-clipboard (Wayland) or xclip (X11)
 
 ## Install
 
